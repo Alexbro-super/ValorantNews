@@ -22,7 +22,7 @@ import os
 import tempfile
 import uuid
 import re
-import random
+from collections import deque
 import aiohttp
 from telethon.tl.types import Message, MessageMediaPhoto, MessageMediaDocument
 from telethon import events
@@ -95,8 +95,32 @@ class ValorantNewsMod(loader.Module):
         self._monitoring = False
         self._handler = None
         self._processed_groups = set()
+        self._processed_groups_queue = deque(maxlen=500)
         self._seen_news = set()
+        self._seen_news_queue = deque(maxlen=1000)
         self._pending_albums = {}
+
+    def _remember_seen_news(self, text_key: str):
+        if not text_key or text_key in self._seen_news:
+            return
+
+        if len(self._seen_news_queue) == self._seen_news_queue.maxlen:
+            old = self._seen_news_queue.popleft()
+            self._seen_news.discard(old)
+
+        self._seen_news_queue.append(text_key)
+        self._seen_news.add(text_key)
+
+    def _remember_processed_group(self, gid):
+        if gid in self._processed_groups:
+            return
+
+        if len(self._processed_groups_queue) == self._processed_groups_queue.maxlen:
+            old = self._processed_groups_queue.popleft()
+            self._processed_groups.discard(old)
+
+        self._processed_groups_queue.append(gid)
+        self._processed_groups.add(gid)
 
     async def client_ready(self, client, db):
         self._client = client
@@ -237,51 +261,51 @@ class ValorantNewsMod(loader.Module):
         temp_files = []
         failed_media = 0
 
-        media_messages = [m for m in reply_messages if m and m.media]
+        try:
+            media_messages = [m for m in reply_messages if m and m.media]
 
-        if media_messages:
-            file_paths_with_type = []
+            if media_messages:
+                file_paths_with_type = []
 
-            for i, msg in enumerate(media_messages, 1):
-                try:
+                for i, msg in enumerate(media_messages, 1):
+                    try:
+                        await utils.answer(
+                            message,
+                            f"📥 <b>Скачиваю медиа {i}/{len(media_messages)}...</b>"
+                        )
+                        path, mtype = await self._download_media_to_temp(msg)
+                        if path:
+                            temp_files.append(path)
+                            file_paths_with_type.append({"path": path, "type": mtype})
+                        else:
+                            failed_media += 1
+                    except Exception as e:
+                        failed_media += 1
+                        logger.warning(f"ValorantNews valbb: ошибка скачивания медиа {i}: {e}")
+
+                if file_paths_with_type:
                     await utils.answer(
                         message,
-                        f"📥 <b>Скачиваю медиа {i}/{len(media_messages)}...</b>"
+                        f"🖼 <b>Загружаю {len(file_paths_with_type)} медиа на Imgur...</b>"
                     )
-                    path, mtype = await self._download_media_to_temp(msg)
-                    if path:
-                        temp_files.append(path)
-                        file_paths_with_type.append({"path": path, "type": mtype})
-                    else:
-                        failed_media += 1
-                except Exception as e:
-                    failed_media += 1
-                    logger.warning(f"ValorantNews valbb: ошибка скачивания медиа {i}: {e}")
+                    imgur_results = await self._upload_media_to_imgur(
+                        [fp["path"] for fp in file_paths_with_type]
+                    )
+                    for fp, result in zip(file_paths_with_type, imgur_results):
+                        direct = result.get("direct")
+                        album = result.get("album")
+                        url = direct or album
+                        if url:
+                            media_urls.append({"url": url, "type": fp["type"]})
+                        else:
+                            failed_media += 1
 
-            if file_paths_with_type:
-                await utils.answer(
-                    message,
-                    f"🖼 <b>Загружаю {len(file_paths_with_type)} медиа на Imgur...</b>"
-                )
-                imgur_results = await self._upload_media_to_imgur(
-                    [fp["path"] for fp in file_paths_with_type]
-                )
-                for fp, result in zip(file_paths_with_type, imgur_results):
-                    direct = result.get("direct")
-                    album = result.get("album")
-                    url = direct or album
-                    if url:
-                        media_urls.append({"url": url, "type": fp["type"]})
-                    else:
-                        failed_media += 1
-
-        # Генерируем BB-код
-        await utils.answer(message, "⏳ <b>Генерирую BB-код через Gemini...</b>")
-        result = await self._process_with_gemini(text, media_urls)
-
-        # Удаляем временные файлы
-        for f in temp_files:
-            self._safe_delete(f)
+            # Генерируем BB-код
+            await utils.answer(message, "⏳ <b>Генерирую BB-код через Gemini...</b>")
+            result = await self._process_with_gemini(text, media_urls)
+        finally:
+            for f in temp_files:
+                self._safe_delete(f)
 
         # Показываем результат
         if result:
@@ -292,11 +316,8 @@ class ValorantNewsMod(loader.Module):
             final_text = "✅ <b>BB-код готов!</b>"
 
             uploaded_photos = sum(1 for m in media_urls if m["type"] == "photo")
-            uploaded_videos = sum(1 for m in media_urls if m["type"] == "video")
             if uploaded_photos:
                 final_text += f"\n🖼 <b>Фото загружено:</b> {uploaded_photos}"
-            if uploaded_videos:
-                final_text += f"\n🎬 <b>Видео загружено:</b> {uploaded_videos}"
             if failed_media:
                 final_text += f"\n⚠️ <b>Не удалось загрузить:</b> {failed_media}"
 
@@ -500,9 +521,7 @@ class ValorantNewsMod(loader.Module):
         if text_key and text_key in self._seen_news:
             return
         if text_key:
-            self._seen_news.add(text_key)
-            if len(self._seen_news) > 1000:
-                self._seen_news = set(list(self._seen_news)[-500:])
+            self._remember_seen_news(text_key)
 
         # Определяем тип медиа
         media_refs = []
@@ -528,9 +547,7 @@ class ValorantNewsMod(loader.Module):
         """Ждём все сообщения альбома, потом обрабатываем"""
         await asyncio.sleep(3)
 
-        self._processed_groups.add(gid)
-        if len(self._processed_groups) > 500:
-            self._processed_groups = set(list(self._processed_groups)[-250:])
+        self._remember_processed_group(gid)
 
         messages = self._pending_albums.pop(gid, [])
         if not messages:
@@ -548,9 +565,7 @@ class ValorantNewsMod(loader.Module):
         if text_key and text_key in self._seen_news:
             return
         if text_key:
-            self._seen_news.add(text_key)
-            if len(self._seen_news) > 1000:
-                self._seen_news = set(list(self._seen_news)[-500:])
+            self._remember_seen_news(text_key)
 
         # Собираем медиа из всех сообщений альбома
         chat_id = messages[0].chat_id
@@ -817,12 +832,9 @@ class ValorantNewsMod(loader.Module):
         preview_text = text[:500] + ("..." if len(text) > 500 else "")
 
         photo_count = sum(1 for r in media_refs if r["type"] == "photo")
-        video_count = sum(1 for r in media_refs if r["type"] == "video")
         media_info = ""
         if photo_count:
             media_info += f"\n🖼 <b>Фото:</b> {photo_count}"
-        if video_count:
-            media_info += f"\n🎬 <b>Видео:</b> {video_count}"
 
         markup = [
             [
@@ -871,74 +883,75 @@ class ValorantNewsMod(loader.Module):
         failed_media = 0
         temp_files = []
 
-        if has_media and chat_id:
-            await call.edit(
-                f"📰 <b>Новость Valorant</b>\n"
-                f"📡 <b>Канал:</b> {utils.escape_html(news_data['channel'])}\n\n"
-                f"📥 <b>Скачиваю {len(media_refs)} медиа из канала...</b>"
-            )
-
-            file_paths_with_type = []
-
-            for i, ref in enumerate(media_refs):
-                try:
-                    msg = await self._client.get_messages(
-                        chat_id, ids=ref["msg_id"]
-                    )
-                    if not msg or not msg.media:
-                        failed_media += 1
-                        continue
-
-                    await call.edit(
-                        f"📰 <b>Новость Valorant</b>\n"
-                        f"📡 <b>Канал:</b> {utils.escape_html(news_data['channel'])}\n\n"
-                        f"📥 <b>Скачиваю медиа {i + 1}/{len(media_refs)}...</b>"
-                    )
-
-                    path, mtype = await self._download_media_to_temp(msg)
-                    if path:
-                        temp_files.append(path)
-                        file_paths_with_type.append(
-                            {"path": path, "type": mtype}
-                        )
-                    else:
-                        failed_media += 1
-                except Exception as e:
-                    failed_media += 1
-                    logger.error(
-                        f"ValorantNews: ошибка скачивания медиа {i + 1}: {e}"
-                    )
-
-            if file_paths_with_type:
+        try:
+            if has_media and chat_id:
                 await call.edit(
                     f"📰 <b>Новость Valorant</b>\n"
                     f"📡 <b>Канал:</b> {utils.escape_html(news_data['channel'])}\n\n"
-                    f"🖼 <b>Загружаю {len(file_paths_with_type)} медиа на Imgur...</b>"
+                    f"📥 <b>Скачиваю {len(media_refs)} медиа из канала...</b>"
                 )
 
-                imgur_results = await self._upload_media_to_imgur(
-                    [fp["path"] for fp in file_paths_with_type]
-                )
+                file_paths_with_type = []
 
-                for fp, result in zip(file_paths_with_type, imgur_results):
-                    direct = result.get("direct")
-                    album = result.get("album")
-                    url = direct or album
-                    if url:
-                        media_urls.append({"url": url, "type": fp["type"]})
-                    else:
+                for i, ref in enumerate(media_refs):
+                    try:
+                        msg = await self._client.get_messages(
+                            chat_id, ids=ref["msg_id"]
+                        )
+                        if not msg or not msg.media:
+                            failed_media += 1
+                            continue
+
+                        await call.edit(
+                            f"📰 <b>Новость Valorant</b>\n"
+                            f"📡 <b>Канал:</b> {utils.escape_html(news_data['channel'])}\n\n"
+                            f"📥 <b>Скачиваю медиа {i + 1}/{len(media_refs)}...</b>"
+                        )
+
+                        path, mtype = await self._download_media_to_temp(msg)
+                        if path:
+                            temp_files.append(path)
+                            file_paths_with_type.append(
+                                {"path": path, "type": mtype}
+                            )
+                        else:
+                            failed_media += 1
+                    except Exception as e:
                         failed_media += 1
+                        logger.error(
+                            f"ValorantNews: ошибка скачивания медиа {i + 1}: {e}"
+                        )
 
-        await call.edit(
-            f"📰 <b>Новость Valorant</b>\n"
-            f"📡 <b>Канал:</b> {utils.escape_html(news_data['channel'])}\n\n"
-            f"⏳ <b>Генерирую BB-код через Gemini...</b>"
-        )
+                if file_paths_with_type:
+                    await call.edit(
+                        f"📰 <b>Новость Valorant</b>\n"
+                        f"📡 <b>Канал:</b> {utils.escape_html(news_data['channel'])}\n\n"
+                        f"🖼 <b>Загружаю {len(file_paths_with_type)} медиа на Imgur...</b>"
+                    )
 
-        result = await self._process_with_gemini(news_data["text"], media_urls)
+                    imgur_results = await self._upload_media_to_imgur(
+                        [fp["path"] for fp in file_paths_with_type]
+                    )
 
-        for f in temp_files:
-            self._safe_delete(f)
+                    for fp, result in zip(file_paths_with_type, imgur_results):
+                        direct = result.get("direct")
+                        album = result.get("album")
+                        url = direct or album
+                        if url:
+                            media_urls.append({"url": url, "type": fp["type"]})
+                        else:
+                            failed_media += 1
+
+            await call.edit(
+                f"📰 <b>Новость Valorant</b>\n"
+                f"📡 <b>Канал:</b> {utils.escape_html(news_data['channel'])}\n\n"
+                f"⏳ <b>Генерирую BB-код через Gemini...</b>"
+            )
+
+            result = await self._process_with_gemini(news_data["text"], media_urls)
+        finally:
+            for f in temp_files:
+                self._safe_delete(f)
 
         if result:
             lines = result.strip().split("\n", 1)
@@ -953,13 +966,8 @@ class ValorantNewsMod(loader.Module):
             uploaded_photos = sum(
                 1 for m in media_urls if m["type"] == "photo"
             )
-            uploaded_videos = sum(
-                1 for m in media_urls if m["type"] == "video"
-            )
             if uploaded_photos:
                 final_text += f"\n🖼 <b>Фото загружено:</b> {uploaded_photos}"
-            if uploaded_videos:
-                final_text += f"\n🎬 <b>Видео загружено:</b> {uploaded_videos}"
             if failed_media:
                 final_text += (
                     f"\n⚠️ <b>Не удалось загрузить:</b> {failed_media}"
@@ -1025,16 +1033,21 @@ class ValorantNewsMod(loader.Module):
         if examples:
             max_ex = int(self.config["max_examples"])
             if len(examples) > max_ex:
-                selected = random.sample(examples, max_ex)
+                selected = list(examples[-max_ex:])
             else:
                 selected = list(examples)
+
+            joined_examples = "\n\n---\n\n".join(selected)
+            max_examples_chars = 8000
+            if len(joined_examples) > max_examples_chars:
+                joined_examples = joined_examples[:max_examples_chars].rsplit("\n", 1)[0]
 
             examples_block = (
                 "\n\n=== ПРИМЕРЫ ГОТОВЫХ ТЕМ С ФОРУМА ===\n"
                 "Ниже приведены реальные темы с форума. "
                 "Твоя задача — писать ТОЧНО в таком же стиле, "
                 "с такой же структурой и BB-кодами.\n\n"
-                + "\n\n---\n\n".join(selected)
+                + joined_examples
                 + "\n\n=== КОНЕЦ ПРИМЕРОВ ===\n"
                 "Строго повторяй стиль, структуру и оформление "
                 "из примеров выше!\n"
@@ -1052,11 +1065,6 @@ class ValorantNewsMod(loader.Module):
                         f"{i}. [Изображение] {mu['url']} — "
                         f"вставь через [IMG]{mu['url']}[/IMG] или "
                         f"[IMG=align=center]{mu['url']}[/IMG]\n"
-                    )
-                elif mu["type"] == "video":
-                    media_block += (
-                        f"{i}. [Видео] {mu['url']} — "
-                        f"просто вставь эту ссылку как есть в текст поста\n"
                     )
             media_block += (
                 "Размести медиафайлы в подходящих местах поста. "
@@ -1092,8 +1100,6 @@ class ValorantNewsMod(loader.Module):
             "[URL=ссылка]текст[/URL]\n"
             "[IMG]url[/IMG], [IMG=align=center]url[/IMG], "
             "[IMG=align=left]url[/IMG]\n"
-            "Для видео — просто вставь прямую ссылку как есть, "
-            "форум сам сделает превью.\n"
             "[LIST][*]пункт[/LIST], [CENTER]текст[/CENTER]\n"
             "[QUOTE]цитата[/QUOTE], [SPOILER=заголовок]текст[/SPOILER]\n"
             + media_block
